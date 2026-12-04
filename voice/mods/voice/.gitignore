@@ -1,0 +1,4 @@
+__pycache__/
+settings.json
+gpui-kit.d.ts
+jsconfig.json

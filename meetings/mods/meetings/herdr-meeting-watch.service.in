@@ -1,0 +1,10 @@
+[Unit]
+Description=Start the Herdr meeting recorder when a Zoom call starts
+
+[Service]
+ExecStart=/usr/bin/python3 @DIR@/watch.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
