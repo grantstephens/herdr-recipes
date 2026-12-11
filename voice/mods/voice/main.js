@@ -127,7 +127,7 @@ export default class Voice extends View {
         .child(div().text_size(11).font_semibold().text_color(m.who === "you" ? t.accent : t.dim).child(m.who === "you" ? "YOU" : m.cut ? "AGENT · CUT OFF" : "AGENT"))
         .child(div().text_size(12).text_color(t.foreground).child(m.text))))
       .when(!(s?.log ?? []).length, (e) => e.child(div().text_size(12).text_color(t.dim)
-        .child("Start voice mode, then talk. A pause ends each message. Talk over the agent to stop it.")))
+        .child("Start voice mode, then talk. A pause ends each message. Go on talking within a few seconds to add to it. Talk over the agent to stop it.")))
 
     return root.child(v_flex().flex_none().items_center().gap(14).py(20).child(button).child(status)).child(log);
   }
