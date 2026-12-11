@@ -22,7 +22,7 @@ Add the panel to a layout as a block: `{ "type": "block", "content": { "mod": "m
 ## Use
 
 1. Open the Meetings panel. Type a name if you want one, then click **Record**.
-2. Click **Stop** when the meeting ends. The notes take about 10 s.
+2. Click **Stop** when the meeting ends. The notes take about 10 s. If the next meeting starts while you record, click **Next meeting**: the recording goes on, and the meeting before it gets its own notes.
 3. The notes are in `~/meetings` (the `folder` setting). The transcript is in `~/meetings/transcripts`.
 
 A meeting where nobody spoke gets no file.
@@ -32,6 +32,8 @@ This mod has no link to other mods, with one exception. When a recording starts,
 ## Record Zoom calls by itself
 
 `./setup.sh --watch` installs a systemd user service, `herdr-meeting-watch`. Every 2 s it asks PipeWire for audio streams of the `zoom` program. An idle Zoom app has none. A call has a microphone stream and a playback stream. After 5 s of Zoom audio, the service starts a recording and shows a desktop notification. After 90 s without Zoom audio, it stops the recording and shows a notification when the notes are ready.
+
+Back-to-back calls: when Zoom audio stops for 5 s or more and then comes back before the recording stops, the service takes that as the next call. The recording goes on, and the call before it gets its own notes. A Zoom audio drop of 5 s or more inside one call splits that call too. The service log (`journalctl --user -u herdr-meeting-watch`) shows each stop of Zoom audio and how long the gap was.
 
 The switch in the panel turns this on and off. It sees only the Zoom desktop app. `python3 watch.py --check` prints the Zoom streams that it sees.
 
@@ -49,8 +51,11 @@ The switch in the panel turns this on and off. It sees only the Zoom desktop app
 | `auto_zoom` | `true` | Record Zoom calls (needs `--watch`) |
 | `zoom_start_after` | `5` | Seconds of Zoom audio before the recording starts |
 | `zoom_end_after` | `90` | Seconds without Zoom audio before the recording stops |
+| `zoom_split_after` | `5` | Seconds without Zoom audio that, when Zoom audio comes back, start the next meeting in the recording |
 
-`python3 meeting.py notes <folder>` writes the notes again from the saved transcript of one meeting. The folders are in `~/.local/share/herdr-meetings/recordings`.
+`python3 meeting.py notes <folder>` writes the notes again from the saved transcript of one recording. It replaces the notes that it wrote before. The folders are in `~/.local/share/herdr-meetings/recordings`.
+
+`python3 meeting.py split <folder> 16:31 17:02:20` splits a recording that holds more than one meeting at those clock times, and writes the notes of each meeting again.
 
 ## Before you record
 

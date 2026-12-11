@@ -37,6 +37,7 @@ HOME = os.path.expanduser("~")
 STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local", "state")), "herdr-meetings")
 STATE = os.path.join(STATE_DIR, "state.json")
 STOP = os.path.join(STATE_DIR, "stop")  # the panel's Stop button creates it
+SPLIT = os.path.join(STATE_DIR, "split")  # a new meeting began: the watcher writes its time, the panel's Split button an empty file
 DATA = os.path.join(HOME, ".local", "share", "herdr-meetings", "recordings")  # raw audio and transcript of each meeting
 OMP = shutil.which("omp") or os.path.join(HOME, ".local", "bin", "omp")
 
@@ -51,6 +52,7 @@ DEFAULTS = {
 
 START_FRAMES, END_FRAMES, PREROLL = 3, 28, 10  # 96 ms of speech starts a sentence, 0.9 s of silence ends it
 MIN_SEGMENT, MAX_SEGMENT = 0.4, 25.0  # Whisper reads 30 s at most
+MIN_PART = 60  # seconds: a split closer than this to the one before is ignored
 NOT_SPEECH = {"", "you", "thanks for watching"}  # what Whisper writes for noise
 
 RATE, FRAME, CONTEXT = 16000, 512, 64  # Silero VAD takes 512-sample frames plus 64 samples of context
@@ -84,7 +86,7 @@ SYSTEM = (
     "Correct a word only when the context makes the right word clear. "
     "Never invent a fact, a name, a date or a decision. When something is unclear, say that it is unclear."
 )
-PROMPT = """Write the notes of the meeting in the attached transcript, in Markdown. \
+PROMPT = """Write the notes of the meeting in the transcript below, in Markdown. \
 "{me}" is the person who recorded the meeting. "Them" is everyone else on the call, and the \
 transcript does not say which of them speaks. Use exactly this structure:
 
@@ -107,7 +109,7 @@ transcript does not say which of them speaks. Use exactly this structure:
 
 Do not write a section about who spoke. Write only the Markdown.
 
-Transcript: @{path}"""
+The transcript follows."""
 
 
 def settings():
@@ -170,60 +172,120 @@ def turns(segments):
 
 
 def omp_notes(cfg, transcript):
-    prompt = PROMPT.format(me=cfg["me"], path=transcript)
+    # The transcript goes in on stdin. As an @file attachment, a long one was cut short, and the
+    # model then wrote read calls for the rest instead of notes.
+    prompt = PROMPT.format(me=cfg["me"]) + "\n\n" + transcript
     cmd = [OMP, "-p", "--no-session", "--no-tools", "--no-skills", "--no-rules", "--no-extensions",
            "--thinking", cfg["notes_thinking"], "--system-prompt", SYSTEM]
     if cfg["notes_model"]:
         cmd += ["--model", cfg["notes_model"]]
-    out = subprocess.run(cmd + [prompt], capture_output=True, text=True, timeout=900, cwd=HOME)
+    out = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=900, cwd=HOME)
     text = re.sub(r"^```(?:markdown)?\n|\n```\s*$", "", out.stdout.strip())
     if out.returncode != 0 or not text:
         raise RuntimeError((out.stderr or "omp wrote nothing").strip()[-300:])
+    if "<invoke" in text:
+        raise RuntimeError("omp wrote tool calls instead of notes")
     return text
 
 
-def build(meeting_dir):
-    """Writes the notes and the transcript of one recorded meeting. Returns the path of the notes,
-    or None when nobody said anything."""
-    cfg = settings()
+def read_meeting(meeting_dir):
     with open(os.path.join(meeting_dir, "meta.json"), encoding="utf-8") as f:
         meta = json.load(f)
-    with open(os.path.join(meeting_dir, "transcript.jsonl"), encoding="utf-8") as f:
-        segments = [json.loads(line) for line in f if line.strip()]
-    segments = turns(drop_echo(sorted(segments, key=lambda s: s["start"])))
+    segments = []
+    try:
+        with open(os.path.join(meeting_dir, "transcript.jsonl"), encoding="utf-8") as f:
+            for line in f:
+                try:
+                    segments.append(json.loads(line))
+                except ValueError:  # a line that the recorder writes at this moment
+                    pass
+    except FileNotFoundError:
+        pass
+    return meta, sorted(segments, key=lambda s: s["start"])
+
+
+def write_meta(meeting_dir, **changes):
+    path = os.path.join(meeting_dir, "meta.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            meta = json.load(f)
+    except (OSError, ValueError):
+        meta = {}
+    meta.update(changes)
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(meta, f)
+    os.replace(path + ".tmp", path)
+
+
+def parts(meta, segments):
+    """One (n, start, end) per meeting in a recording, in seconds from its start. `splits` in
+    meta.json are where a new meeting began (back-to-back calls in one recording)."""
+    total = max(meta.get("duration") or 0, segments[-1]["end"] if segments else 0)
+    edges = [0.0, *sorted(meta.get("splits") or []), total]
+    return [(n, a, b) for n, (a, b) in enumerate(zip(edges, edges[1:]))]
+
+
+def build_part(meeting_dir, meta, segments, n, start, end):
+    """Writes the notes and the transcript of meeting n of a recording: the speech from `start` to
+    `end`. Returns the path of the notes, or None when nobody said anything in it."""
+    cfg = settings()
+    last = n == len(meta.get("splits") or [])
+    mine = [{**s, "start": s["start"] - start, "end": s["end"] - start} for s in segments
+            if start <= s["start"] and (s["start"] < end or last)]
+    mine = turns(drop_echo(mine))
     names = {"me": cfg["me"], "them": "Them"}
-    lines = [(f"[{hms(t['start'])}]", names[t["who"]], t["text"]) for t in segments]
+    lines = [(f"[{hms(t['start'])}]", names[t["who"]], t["text"]) for t in mine]
     if not lines:
         return None
-    plain = os.path.join(meeting_dir, "transcript.txt")
-    with open(plain, "w", encoding="utf-8") as f:
-        f.write("\n".join(f"{when} {who}: {text}" for when, who, text in lines) + "\n")
+    text = "\n".join(f"{when} {who}: {said}" for when, who, said in lines) + "\n"
+    plain = "transcript.txt" if not meta.get("splits") else f"transcript-{n + 1}.txt"
+    with open(os.path.join(meeting_dir, plain), "w", encoding="utf-8") as f:
+        f.write(text)
 
     notes, error = None, None
     try:
-        notes = omp_notes(cfg, plain)
+        notes = omp_notes(cfg, text)
     except Exception as e:
         error = str(e)
     title, body = None, f"Notes could not be written: {error}. The transcript is complete.\n"
     if notes:
         first, _, rest = notes.partition("\n")
         title, body = (first[2:].strip(), rest.strip()) if first.startswith("# ") else (None, notes)
-    title = meta.get("title") or title or "Meeting"
+    # A title typed at Record names the first meeting only.
+    title = (meta.get("title") if n == 0 else None) or title or "Meeting"
 
-    started = datetime.datetime.fromtimestamp(meta["started"])
-    duration = meta.get("duration") or (segments[-1]["end"] if segments else 0)
+    started = datetime.datetime.fromtimestamp(meta["started"] + start)
+    duration = end - start
     os.makedirs(os.path.join(cfg["folder"], "transcripts"), exist_ok=True)
-    stem, n = f"{started:%Y-%m-%d-%H%M}-{slug(title)}", 1
+    stem, k = f"{started:%Y-%m-%d-%H%M}-{slug(title)}", 1
     while os.path.exists(os.path.join(cfg["folder"], f"{stem}.md")):
-        n += 1
-        stem = f"{started:%Y-%m-%d-%H%M}-{slug(title)}-{n}"
+        k += 1
+        stem = f"{started:%Y-%m-%d-%H%M}-{slug(title)}-{k}"
     with open(os.path.join(cfg["folder"], "transcripts", f"{stem}.md"), "w", encoding="utf-8") as f:
-        f.write(f"# Transcript: {title}\n\n" + "\n\n".join(f"**{when} {who}:** {text}" for when, who, text in lines) + "\n")
+        f.write(f"# Transcript: {title}\n\n" + "\n\n".join(f"**{when} {who}:** {said}" for when, who, said in lines) + "\n")
     path = os.path.join(cfg["folder"], f"{stem}.md")
     with open(path, "w", encoding="utf-8") as f:
         f.write(f"# {title}\n\n- **Date:** {started:%A %-d %B %Y, %H:%M}\n- **Length:** {round(duration / 60)} min\n"
                 f"- **Transcript:** [transcripts/{stem}.md](transcripts/{stem}.md)\n\n{body}\n")
     return path
+
+
+def build(meeting_dir):
+    """Writes the notes of every meeting in a recording again, and deletes the notes that it
+    wrote before. Returns the paths of the notes. A meeting without speech gets none."""
+    meta, segments = read_meeting(meeting_dir)
+    for old in meta.get("notes") or []:
+        for path in (old, os.path.join(os.path.dirname(old), "transcripts", os.path.basename(old))):
+            if os.path.exists(path):
+                os.remove(path)
+    paths = [p for p in (build_part(meeting_dir, meta, segments, *part) for part in parts(meta, segments)) if p]
+    write_meta(meeting_dir, notes=paths)
+    return paths
+
+
+def notify(title, body):
+    subprocess.run(["notify-send", "--app-name=Herdr meetings", "--icon=audio-input-microphone", title, body],
+                   capture_output=True, check=False)
 
 
 def forget_old_audio(cfg):
@@ -255,9 +317,13 @@ class Meeting:
         self.stopping = threading.Event()
         self.captured = threading.Event()
         self.exit = threading.Event()
+        self.splits = []  # seconds from the start where a new meeting began
+        self.pending = []  # the start of each sentence that waits for Whisper
+        self.notes = []  # the notes of the meetings that ended while the recording went on
+        self.part_threads = []
         self.state = {"phase": "recording", "title": title, "started": self.started, "elapsed": 0.0, "levels": self.level,
                       "segments": 0, "words": 0, "pending": 0, "tail": [], "dir": self.dir, "notes": None,
-                      "error": None, "warning": None, "pid": os.getpid()}
+                      "error": None, "warning": None, "pid": os.getpid(), "parts": 1}
 
     # The panel reads this file. A `beat` older than 5 s means the recorder is gone.
     def write(self):
@@ -284,6 +350,8 @@ class Meeting:
     def cut(self, who, start, frames, quiet):
         audio = np.concatenate(frames[: len(frames) - max(0, quiet - 6)])
         if len(audio) / RATE >= MIN_SEGMENT:
+            with self.lock:
+                self.pending.append(start)
             self.jobs.put((who, start, audio))
 
     # One stream: pw-record gives raw 16 kHz mono, which is also kept on disk.
@@ -358,14 +426,58 @@ class Meeting:
                     self.warn(f"One sentence was not written down: {e}")
                 finally:
                     self.busy = False
+                    with self.lock:
+                        self.pending.remove(start)
+
+    # A new meeting began in the same recording (back-to-back calls). The meeting before it gets
+    # its notes as soon as its sentences are written down, while the recording goes on.
+    def split(self):
+        try:
+            with open(SPLIT, encoding="utf-8") as f:
+                at = float(f.read().strip())
+        except (OSError, ValueError):
+            at = time.time()  # the panel's Split button: here
+        try:
+            os.remove(SPLIT)
+        except OSError:
+            pass
+        start = self.splits[-1] if self.splits else 0.0
+        cut = min(max(at, self.started), time.time()) - self.started
+        if cut - start < MIN_PART:
+            return
+        self.splits.append(cut)
+        write_meta(self.dir, splits=self.splits)
+        with self.lock:
+            self.state["parts"] = len(self.splits) + 1
+        thread = threading.Thread(target=self.finish_part, args=(len(self.splits) - 1, start, cut), daemon=True)
+        self.part_threads.append(thread)
+        thread.start()
+
+    def finish_part(self, n, start, end):
+        # A sentence that began before the cut can still be spoken, and then it waits for Whisper.
+        while time.time() - self.started < end + MAX_SEGMENT + 2:
+            time.sleep(1)
+        while True:
+            with self.lock:
+                if not any(s < end for s in self.pending):
+                    break
+            time.sleep(1)
+        meta, segments = read_meeting(self.dir)
+        path = build_part(self.dir, meta, segments, n, start, end)
+        if path:
+            with self.lock:
+                self.notes = sorted([*self.notes, path])
+            with open(path, encoding="utf-8") as f:
+                title = f.readline().lstrip("# ").strip()
+            notify("Meeting notes saved", f"{title}\n{path}")
 
     def run(self):
         os.makedirs(STATE_DIR, exist_ok=True)
         os.makedirs(self.dir)
-        if os.path.exists(STOP):
-            os.remove(STOP)
-        with open(os.path.join(self.dir, "meta.json"), "w", encoding="utf-8") as f:
-            json.dump({"title": self.title, "started": self.started}, f)
+        for path in (STOP, SPLIT):
+            if os.path.exists(path):
+                os.remove(path)
+        write_meta(self.dir, title=self.title, started=self.started)
         forget_old_audio(self.cfg)
         threading.Thread(target=self.heartbeat, daemon=True).start()
         captures = [threading.Thread(target=self.capture, args=("me", None), daemon=True),
@@ -376,6 +488,8 @@ class Meeting:
         while not self.stopping.is_set():
             if os.path.exists(STOP):
                 self.stopping.set()
+            elif os.path.exists(SPLIT):
+                self.split()
             time.sleep(0.25)
         duration = time.time() - self.started
         with self.lock:
@@ -386,17 +500,22 @@ class Meeting:
             t.join()
         self.captured.set()
         worker.join()
-        with open(os.path.join(self.dir, "meta.json"), "w", encoding="utf-8") as f:
-            json.dump({"title": self.title, "started": self.started, "duration": duration}, f)
+        write_meta(self.dir, duration=duration, splits=self.splits)
         with self.lock:
             self.state["phase"] = "writing"
-        path = build(self.dir)
+        meta, segments = read_meeting(self.dir)
+        path = build_part(self.dir, meta, segments, *parts(meta, segments)[-1])
+        for t in self.part_threads:
+            t.join()
+        notes = self.notes + ([path] if path else [])
+        write_meta(self.dir, notes=notes)
         with self.lock:
-            self.state.update(phase="done", notes=path)
-            if path is None:
+            self.state.update(phase="done", notes=notes[-1] if notes else None)
+            if not notes:
                 self.state["warning"] = "No speech was heard, so no notes were written."
-        if os.path.exists(STOP):
-            os.remove(STOP)
+        for path in (STOP, SPLIT):
+            if os.path.exists(path):
+                os.remove(path)
         self.exit.set()
         self.write()
 
@@ -417,9 +536,22 @@ def main():
         # CTranslate2 aborts during normal interpreter teardown, so skip it.
         os._exit(0)
     elif args[:1] == ["notes"] and len(args) == 2:
-        print(build(args[1]) or "No speech was heard in this meeting.")
+        print("\n".join(build(args[1])) or "No speech was heard in this meeting.")
+    elif args[:1] == ["split"] and len(args) >= 3:
+        # Splits a recording that holds more than one meeting at the given clock times, and
+        # writes the notes of each meeting again.
+        meta, _ = read_meeting(args[1])
+        day = datetime.datetime.fromtimestamp(meta["started"]).date()
+        cuts = []
+        for text in args[2:]:
+            at = datetime.datetime.combine(day, datetime.time.fromisoformat(text)).timestamp() - meta["started"]
+            if at <= 0:
+                sys.exit(f"{text} is before the recording started.")
+            cuts.append(at)
+        write_meta(args[1], splits=sorted(cuts))
+        print("\n".join(build(args[1])) or "No speech was heard in this meeting.")
     else:
-        sys.exit("usage: meeting.py run [title] | meeting.py notes <meeting folder>")
+        sys.exit("usage: meeting.py run [title] | meeting.py notes <meeting folder> | meeting.py split <meeting folder> <HH:MM[:SS]>...")
 
 
 if __name__ == "__main__":

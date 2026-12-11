@@ -23,6 +23,7 @@ HOME = os.path.expanduser("~")
 STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local", "state")), "herdr-meetings")
 STATE = os.path.join(STATE_DIR, "state.json")  # written by meeting.py
 STOP = os.path.join(STATE_DIR, "stop")  # meeting.py stops when this file exists
+SPLIT = os.path.join(STATE_DIR, "split")  # meeting.py starts a new meeting at the time in this file
 WATCH = os.path.join(STATE_DIR, "watch.json")  # for the panel
 HC = shutil.which("hc") or os.path.join(HOME, ".local", "bin", "hc")
 LAUNCHER = os.path.join(HERE, "meeting.sh")
@@ -34,6 +35,9 @@ DEFAULTS = {
     "auto_zoom": True,  # record every Zoom call
     "zoom_start_after": 5,  # seconds of Zoom audio before the recording starts, so a chime does not start it
     "zoom_end_after": 90,  # seconds without Zoom audio before the recording stops
+    # Seconds without Zoom audio that, when Zoom audio comes back, mean the next call began
+    # (back-to-back calls): the recording goes on, and the call before it gets its own notes.
+    "zoom_split_after": 5,
 }
 
 
@@ -120,6 +124,12 @@ def watch():
         cfg = settings()
         zoom = any(s["state"] == "running" for s in zoom_streams())
         now = time.time()
+        back_after = now - off_since if zoom and off_since is not None else None  # Zoom audio is back after this gap
+        if not zoom and on_since is not None:
+            print("Zoom audio stopped", flush=True)
+        if back_after is not None:
+            print(f"Zoom audio came back after {back_after:.0f} s", flush=True)
+        gap_start = off_since
         on_since, off_since = (on_since or now, None) if zoom else (None, off_since or now)
         state = read_state()
         live = bool(state) and state.get("phase") in LIVE and now - state.get("beat", 0) < 5
@@ -135,6 +145,13 @@ def watch():
                 else:
                     notify("Could not start the meeting recorder", error)
                     print(f"Could not start the recorder: {error}", file=sys.stderr, flush=True)
+            # Zoom has no audio streams between calls, so a short gap during a recording is the
+            # change from one call to the next.
+            if back_after is not None and back_after >= cfg["zoom_split_after"] and live and state["phase"] == "recording":
+                with open(SPLIT, "w", encoding="utf-8") as f:
+                    f.write(str(gap_start))
+                notify("A new Zoom call", "The recording goes on. The call before it gets its own notes.")
+                print(f"New Zoom call after a {back_after:.0f} s gap: new meeting in the recording", flush=True)
             if not zoom and off_since is not None and now - off_since >= cfg["zoom_end_after"]:
                 armed = True
                 if mine and live and state["phase"] == "recording" and state.get("started", 0) >= mine:
