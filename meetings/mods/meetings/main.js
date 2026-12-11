@@ -12,6 +12,7 @@ const LAUNCHER = () => `${home()}/.config/herdr-app/mods/meetings/meeting.sh`;
 const SETTINGS = () => `${home()}/.config/herdr-app/mods/meetings/settings.json`;
 const STATE = () => `${home()}/.local/state/herdr-meetings/state.json`;
 const STOP = () => `${home()}/.local/state/herdr-meetings/stop`;
+const SPLIT = () => `${home()}/.local/state/herdr-meetings/split`;
 const WATCH = () => `${home()}/.local/state/herdr-meetings/watch.json`;
 const LIVE = ["recording", "finishing", "writing"];
 
@@ -109,6 +110,9 @@ export default class Meetings extends View {
 
   stop() { if (this.state?.phase === "recording") exec("touch", [STOP()]); }
 
+  // The next meeting began in the same recording: the one before it gets its own notes.
+  split() { if (this.state?.phase === "recording") exec("touch", [SPLIT()]); }
+
   // The watcher service reads settings.json on every poll, so the change applies within seconds.
   toggleAuto(cx) {
     cx.spawn(async (cx) => {
@@ -163,7 +167,11 @@ export default class Meetings extends View {
 
     const status = v_flex().items_center().gap(8).px(14)
       .when(on, (e) => e.child(div().text_size(20).font_semibold().child(clock(s.elapsed))))
-      .when(recording, (e) => e.child(this.meter("You", s.levels.me, t.accent, t)).child(this.meter("Them", s.levels.them, t.done, t)))
+      .when(recording, (e) => e.child(this.meter("You", s.levels.me, t.accent, t)).child(this.meter("Them", s.levels.them, t.done, t))
+        .child(h_flex().gap(8).items_center()
+          .when((s.parts ?? 1) > 1, (r) => r.child(div().text_size(11).text_color(t.dim).child(`Meeting ${s.parts} of this recording`)))
+          .child(div().id("meeting-split").px(10).py(3).rounded(7).border_1().border_color(t.border).text_size(11).cursor_pointer()
+            .hover((h) => h.bg(t.hover)).on_click(() => this.split()).child("Next meeting"))))
       .when(s?.phase === "finishing", (e) => e.child(div().text_size(12).text_color(t.blocked)
         .child(`Writing down the rest: ${s.pending} sentence${s.pending === 1 ? "" : "s"} left`)))
       .when(s?.phase === "writing", (e) => e.child(div().text_size(12).text_color(t.blocked).child("Writing the notes…")))
