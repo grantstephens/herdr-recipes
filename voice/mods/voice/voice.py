@@ -35,7 +35,8 @@ HC = shutil.which("hc") or os.path.join(HOME, ".local", "bin", "hc")
 OMP = shutil.which("omp") or os.path.join(HOME, ".local", "bin", "omp")
 
 RATE, FRAME, CONTEXT = 16000, 512, 64  # Silero takes 512-sample frames plus 64 samples of context.
-START_FRAMES, END_FRAMES, PREROLL = 3, 50, 10  # 96 ms of speech starts, 1.6 s of silence ends.
+START_FRAMES, PREROLL = 3, 10  # 96 ms of speech starts an utterance. settings.json "pause" ends it.
+REJOIN_FRAMES = 8  # 256 ms more speech after the start (about 350 ms in all), not a cough, stops the agent
 MIN_SPEECH, MAX_SPEECH = 0.4, 30.0
 BARGE_FRAMES, BARGE_PROB = 3, 0.45  # talking over the agent needs 96 ms of speech
 MUTE_TAIL = 0.6  # without echo cancel: seconds the mic stays ignored after the speaker stops
@@ -46,8 +47,10 @@ SKIP = os.path.join(STATE_DIR, "skip")  # the panel's Skip button creates it
 # change needs no restart. Kokoro takes speed 0.5-2.0 and voices such as af_heart or bf_emma, or a
 # blend such as "bf_emma:0.5+bm_lewis:0.5". Phonon (omp say) clamps speed to 0.8-1.3 and takes
 # voices such as harper. "vocabulary" lists words that Whisper often gets wrong, such as tool names.
+# "pause" is the seconds of silence that end a message. Talk again within "rejoin" seconds after it
+# went, before the agent answers, and the agent stops: the new words go with the old ones.
 SETTINGS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "settings.json")
-DEFAULTS = {"engine": "kokoro", "voice": "", "speed": 1.0, "vocabulary": ""}
+DEFAULTS = {"engine": "kokoro", "voice": "", "speed": 1.0, "vocabulary": "", "pause": 2.4, "rejoin": 4.0}
 KOKORO = os.path.join(DATA, "kokoro")
 REPLY_WAV = os.path.join(STATE_DIR, "reply.wav")
 JUNK = {"", "you", "thank you", "thanks for watching", "bye", "okay", "uh", "um"}
@@ -167,6 +170,11 @@ class Voice:
         self.live = None  # the frames of the utterance in progress, for the live transcript
         self.checked = 0.0
         self.written = 0.0
+        self.sent_text = ""
+        self.rejoined = False  # the agent was stopped, so the next message goes with the last one
+        self.parts = []  # the words of the message so far: a long talk, or one that the person goes on with
+        self.ended_at = 0.0  # when the person last stopped talking
+        self.continuing = False  # the talk in progress started soon after the last one ended
 
     # The panel polls this file. `beat` tells it the helper is alive.
     def write(self, force=False):
@@ -218,6 +226,14 @@ class Voice:
         if self.say and self.say.poll() is None:
             self.say.terminate()
 
+    # The person goes on with the message that the agent has already: stop the agent before it does
+    # much with half of it. The run loop then sends the whole message again.
+    def interrupt(self):
+        self.rejoined = True
+        subprocess.run([HC, "interrupt", self.terminal, "--timeout", "5"], capture_output=True, timeout=30)
+
+    # Puts (audio or None, final) on self.utterances. Only a pause ends a message (final). Whisper
+    # takes 30 s at a time, so a longer talk goes in parts, cut at a gap between words.
     def capture(self):
         vad = Vad()
         cmd = ["arecord", "-q", "-f", "S16_LE", "-r", str(RATE), "-c", "1", "-t", "raw"]
@@ -226,7 +242,8 @@ class Voice:
             cmd[2:2] = ["-D", "pipewire"]
             env["PIPEWIRE_NODE"] = MIC_NODE
         self.mic = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
-        recent, speech, voiced, quiet = [], [], 0, 0
+        recent, speech, voiced, quiet, said, end_frames = [], [], 0, 0, 0, 50
+        talking = chunked = False
         while self.running:
             raw = self.mic.stdout.read(FRAME * 2)
             if len(raw) < FRAME * 2:
@@ -239,33 +256,51 @@ class Voice:
             with self.lock:
                 self.state["level"] = min(1.0, float(np.sqrt(np.mean(frame ** 2))) * 8)
             if (self.speaking and not self.echo_cancel) or time.time() < self.mute_until:
-                if speech or recent:
+                if talking or recent:
                     vad.reset()
-                    recent, speech, voiced, quiet, self.hearing = [], [], 0, 0, False
+                    recent, speech, voiced, quiet, talking, self.hearing = [], [], 0, 0, False, False
                     self.live = None
                 continue
             prob = vad(frame)
             if self.speaking:
                 self.peak = max(self.peak, prob)
-            if not speech:
+            if not talking:
                 recent = (recent + [frame])[-PREROLL:]
                 frames, threshold = (BARGE_FRAMES, BARGE_PROB) if self.speaking else (START_FRAMES, 0.5)
                 voiced = voiced + 1 if prob >= threshold else 0
                 if voiced >= frames:
-                    speech, quiet, self.hearing = list(recent), 0, True
+                    speech, quiet, said, talking, chunked, self.hearing = list(recent), 0, 0, True, False, True
                     self.live = speech
+                    prefs = read_settings()
+                    end_frames = max(10, round(float(prefs["pause"]) * RATE / FRAME))
+                    # Talk that starts soon after the last message ended goes on with it.
+                    self.continuing = time.time() - self.ended_at < float(prefs["rejoin"])
                     if self.speaking:
                         self.barge()
                 continue
             speech.append(frame)
             quiet = quiet + 1 if prob < 0.35 else 0
-            if quiet >= END_FRAMES or len(speech) * FRAME / RATE >= MAX_SPEECH:
-                audio = np.concatenate(speech[: len(speech) - max(0, quiet - 8)])
-                if len(audio) / RATE >= MIN_SPEECH:
-                    self.utterances.put(audio)
-                recent, speech, voiced, quiet, self.hearing = [], [], 0, 0, False
+            said += prob >= 0.5
+            # The agent has the last message already: stop it once this is clearly speech.
+            if self.continuing and said == REJOIN_FRAMES and self.waiting and not self.speaking:
+                threading.Thread(target=self.interrupt, daemon=True).start()
+            seconds = len(speech) * FRAME / RATE
+            if quiet >= end_frames:
+                kept = speech[: max(0, len(speech) - max(0, quiet - 8))]
+                audio = np.concatenate(kept) if kept else None
+                real = audio is not None and len(audio) / RATE >= MIN_SPEECH
+                # A message that waits for this one needs its end, even after a short sound.
+                if real or chunked or self.continuing:
+                    self.utterances.put((audio if real or chunked else None, True))
+                if real or chunked:
+                    self.ended_at = time.time()
+                recent, speech, voiced, quiet, talking, self.hearing = [], [], 0, 0, False, False
                 self.live = None
                 vad.reset()
+            elif seconds >= MAX_SPEECH or (seconds >= MAX_SPEECH - 5 and prob < 0.35):
+                self.utterances.put((np.concatenate(speech), False))
+                speech, chunked = [], True
+                self.live = speech
 
     def transcribe(self, model, audio):
         self.transcribing = True
@@ -295,7 +330,7 @@ class Voice:
             text = " ".join(s.text.strip() for s in segments).strip()
             if self.live is frames:
                 with self.lock:
-                    self.state["partial"] = text
+                    self.state["partial"] = " ".join(self.parts + [text])
                 self.write(True)
 
     # Reads the agent's omp session from where it was when voice mode began, and returns
@@ -407,7 +442,7 @@ class Voice:
     # transcript, so the conversation goes on without a Stop and Start.
     def reload_if_changed(self):
         mtime = os.path.getmtime(__file__)
-        if mtime == self.mtime or self.hearing or self.speaking or not self.utterances.empty():
+        if mtime == self.mtime or self.hearing or self.speaking or self.parts or not self.utterances.empty():
             return
         self.mtime = mtime
         if subprocess.run([sys.executable, "-m", "py_compile", __file__], capture_output=True).returncode != 0:
@@ -454,20 +489,33 @@ class Voice:
         heard, pending = resume, []
         while self.running:
             try:
-                audio = self.utterances.get(timeout=0.3)
+                item = self.utterances.get(timeout=0.3)
             except queue.Empty:
-                audio = None
-            if audio is not None:
-                text = self.transcribe(model, audio)
-                with self.lock:
-                    self.state["partial"] = None
+                item = None
+            if item is not None:
+                audio, final = item
+                text = self.transcribe(model, audio) if audio is not None else ""
                 if text:
-                    self.log("you", text)
-                    self.send(text)
-                    subprocess.Popen(["pw-play", BEEP], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    self.waiting = heard = True
-                    # A reply that arrived before this message answers an older one.
-                    pending = []
+                    self.parts.append(text)
+                with self.lock:
+                    self.state["partial"] = " ".join(self.parts) or None
+                # When the person already goes on with it, the message waits for the rest.
+                if final and not (self.hearing and self.continuing):
+                    message, self.parts = " ".join(self.parts), []
+                    if self.rejoined:
+                        # The agent was stopped for this: the new words finish the last message.
+                        self.rejoined = False
+                        message = f"{self.sent_text} {message}".strip()
+                    with self.lock:
+                        self.state["partial"] = None
+                    if message:
+                        self.log("you", message)
+                        self.send(message)
+                        self.sent_text = message
+                        subprocess.Popen(["pw-play", BEEP], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        self.waiting = heard = True
+                        # A reply that arrived before this message answers an older one.
+                        pending = []
             # The reply to the start message stays silent: voice mode opens listening.
             fresh = self.replies()
             if fresh:
